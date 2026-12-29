@@ -1,0 +1,164 @@
+namespace vamp_sqlite
+
+priv fn initialize() needs { sql.Db } fails { sql.Error } {
+    let migrations = [sql.Migration { version: 1, name: "create_balances",
+        up: "CREATE TABLE left_accounts (id INTEGER PRIMARY KEY, balance INTEGER);
+             CREATE TABLE right_accounts (id INTEGER PRIMARY KEY, balance INTEGER);
+             INSERT INTO left_accounts VALUES (1, 100);
+             INSERT INTO right_accounts VALUES (1, 200)" }]
+    let _ = sql.migrate(migrations)?
+}
+
+test "unavailable extensions and unsafe paths are refused" {
+    provide { Native } {
+        assert (try install("relative.so")) is .Err(.Usage)
+        assert (try install("/does-not-exist/multiwriter.so")) is .Err(.Connection)
+        for bad in ["", ":memory:", "file:app.db", "app.db?mw=0", "app%23", "bad\0path"] {
+            assert (try connect(bad, .Multiwriter)) is .Err(.Usage)
+        }
+    }
+}
+
+test "stock WAL round-trips bound values, migrates and restores transaction state" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("stock.sqlite3")?
+        provide { Open(path, .Stock) } {
+            initialize()?
+            initialize()?
+            let bytes: Vec<u8> = [0, 1, 255]
+            let value = "A'B; café"
+            assert sql"SELECT $value".scalar<str>()? == value
+            assert sql"SELECT $bytes".scalar<Vec<u8>>()? == bytes
+            assert sql"PRAGMA journal_mode".scalar<str>()? == "wal"
+            assert sql"PRAGMA synchronous".scalar<i64>()? == 2
+            assert sql"PRAGMA foreign_keys".scalar<i64>()? == 1
+            let tx = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(tx), .Exec, "UPDATE left_accounts SET balance = 0", [], 0)?
+            sql.Db.rollback(tx)?
+            assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 100
+            assert (try sql"INSERT INTO left_accounts VALUES (1, 500)".exec()) is .Err(.UniqueViolation)
+            assert (try sql.exec("UPDATE left_accounts SET balance=?; DELETE FROM left_accounts", [.Int(1)])) is .Err(.Usage)
+            assert (try sql.exec(" ", [])) is .Err(.Usage)
+            assert (try sql.exec("INSERT INTO missing_table VALUES (?)", [.Int(1)])) is .Err(_)
+        }
+    }
+}
+
+test "two private WALs can stage independent writes and reject a conflicting commit" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let module = std.sys.Env.var("VAMP_SQLITE_EXTENSION") ?? fail std.NotFound {}
+        install(module)?
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        for mode in [Mode.Multiwriter, Mode.Processes] {
+            let path = temp.join("concurrent-$mode.sqlite3")?
+            provide { Open(path, mode) } {
+                initialize()?
+                let first = sql.Db.begin(.Immediate)?
+                let _ = sql.Db.run(.In(first), .Exec, "UPDATE left_accounts SET balance = 101 WHERE id = 1", [], 0)?
+                provide { Open(path, mode) } {
+                    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                        tx.exec(sql"UPDATE right_accounts SET balance = 201 WHERE id = 1")?
+                    })?
+                }
+                sql.Db.commit(first)?
+                assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 101
+                assert sql"SELECT balance FROM right_accounts".scalar<i64>()? == 201
+                let second = sql.Db.begin(.Immediate)?
+                let _ = sql.Db.run(.In(second), .Exec, "UPDATE left_accounts SET balance = 102 WHERE id = 1", [], 0)?
+                provide { Open(path, mode) } {
+                    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                        tx.exec(sql"UPDATE left_accounts SET balance = 103 WHERE id = 1")?
+                    })?
+                }
+                assert (try sql.Db.commit(second)) is .Err(.Busy)
+                sql.Db.rollback(second)?
+                assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 103
+                let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                    tx.exec(sql"UPDATE left_accounts SET balance = balance + 1 WHERE id = 1")?
+                })?
+            }
+            provide { Open(path, mode) } {
+                assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 104
+                assert sql"PRAGMA integrity_check".scalar<str>()? == "ok"
+            }
+        }
+    }
+}
+
+test "stock WAL refuses a second writer without waiting on a busy handler" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("stock.sqlite3")?
+        provide { Open(path, .Stock) } {
+            initialize()?
+            let first = sql.Db.begin(.Immediate)?
+            provide { Open(path, .Stock) } {
+                assert sql"PRAGMA busy_timeout".scalar<i64>()? == 0
+                assert (try sql.Db.begin(.Immediate)) is .Err(.Busy)
+            }
+            sql.Db.rollback(first)?
+        }
+    }
+}
+
+test "shared tasks cannot borrow an open transaction or sneak in an autocommit" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("shared.sqlite3")?
+        provide { Open(path, .Stock) } {
+            initialize()?
+            let first = sql.Db.begin(.Immediate)?
+            scope {
+                let other = fork {
+                    (try sql"UPDATE left_accounts SET balance = 0".exec()) is .Err(.Busy) &&
+                    (try sql.Db.run(.In(first), .Exec, "UPDATE left_accounts SET balance = 0", [], 0)) is .Err(.Transaction) &&
+                    (try sql.Db.commit(first)) is .Err(.Transaction)
+                }
+                assert std.tasks.Task.join_ok(move other)
+            }
+            sql.Db.commit(first)?
+            assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 100
+        }
+    }
+}
+
+test "retrying the entire transaction rolls back each unsuccessful attempt" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("retry.sqlite3")?
+        provide { Open(path, .Stock) } {
+            initialize()?
+            let attempts = std.sync.Atomic.new<u64>(0)
+            let n = sql.tx_retry_write(3, |mut tx: sql.Tx| -> Result<i64, sql.Error> {
+                let updated = try tx.exec(sql"UPDATE left_accounts SET balance = balance + 1")
+                if attempts.fetch_add(1, .AcqRel) == 0 { return .Err(.Busy) }
+                updated
+            })?
+            assert n == 1 && attempts.load(.Acquire) == 2
+            assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 101
+        }
+    }
+}
+
+test "unmanaged and read-only transactions cannot leak changes into later requests" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let path = temp.join("guard.sqlite3")?
+        provide { Open(path, .Stock) } {
+            initialize()?
+            assert (try sql.exec("BEGIN", [])) is .Err(.Transaction)
+            assert (try sql.exec_script("BEGIN; DELETE FROM left_accounts")) is .Err(.Transaction)
+            let read = sql.Db.begin(.ReadOnly)?
+            assert (try sql.Db.run(.In(read), .Exec, "DELETE FROM left_accounts", [], 0)) is .Err(.Usage)
+            sql.Db.rollback(read)?
+            assert sql"SELECT balance FROM left_accounts".scalar<i64>()? == 100
+        }
+    }
+}

@@ -1,0 +1,59 @@
+namespace vamp_sqlite
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Stock, Multiwriter, Processes }
+
+priv fn open_handle(name: str) -> Database needs { Native } fails { sql.Error } {
+    if Native.threadsafe() == 0 { fail .Connection }
+    let out = [0u64; 1]
+    // READWRITE | CREATE | URI | FULLMUTEX
+    let rc = Native.open(terminated(name), mut out, 0x10046, 0)
+    let db = Database { raw: out[0] }
+    if rc != 0 || db.raw == 0 {
+        if db.raw != 0 { let _ = Native.close(db) }
+        if rc == 5 || rc == 6 { fail .Busy }
+        fail .Connection
+    }
+    db
+}
+
+/// Call once at startup, before opening worker connections. Only trusted host configuration
+/// may choose this path. Loading a SQLite extension executes native code in the process.
+pub fn install(path: str) needs { Native } fails { sql.Error } {
+    if !path.starts_with("/") || path.contains("\0") { fail .Usage }
+    let db = open_handle(":memory:")?
+    defer { let _ = Native.close(db) }
+    if Native.enable(db, 1) != 0 { fail .Connection }
+    let rc = Native.load(db, terminated(path), c"sqlite3_multiwriter_init", 0)
+    if Native.enable(db, 0) != 0 || rc != 0 { fail .Connection }
+    let .Rows { rows } = execute(db, .Query, "SELECT mw_version_number()", [])? else { fail .Connection }
+    if rows.items.len() != 1 || rows.items[0].vals[0] != .Int(7000) { fail .Connection }
+}
+
+priv fn configure(db: Database, mode: Mode) needs { Native } fails { sql.Error } {
+    checked(Native.extended(db, 1))?
+    if mode != .Stock {
+        // Upstream MW_FCNTL_TXINFO is accepted only by a multiwriter lane.
+        let info = [0u64; 16]
+        if Native.control(db, c"main", 0x4d570001, mut info) != 0 { fail .Connection }
+    }
+    let .Rows { rows } = execute(db, .Query, "PRAGMA journal_mode=WAL", [])? else { fail .Connection }
+    if rows.items.len() != 1 || rows.items[0].vals[0] != .Text("wal") { fail .Connection }
+    script(db, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0")?
+}
+
+priv fn connect(path: str, mode: Mode) -> Database needs { Native } fails { sql.Error } {
+    if path.is_empty() || path.starts_with("//") || path.contains(":") || path.contains("%") ||
+        path.contains("?") || path.contains("#") || path.contains("\0") { fail .Usage }
+    let uri = match mode {
+        .Stock => path.clone(),
+        .Multiwriter => "file:$path?vfs=multiwriter&mw=1&mw_rebase=1",
+        .Processes => "file:$path?vfs=multiwriter&mw=1&mw_rebase=1&mw_mp=1",
+    }
+    let db = open_handle(uri)?
+    if (try configure(db, mode)) is .Err(reason) {
+        let _ = Native.close(db)
+        fail reason
+    }
+    db
+}

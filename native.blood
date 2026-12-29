@@ -1,0 +1,45 @@
+namespace vamp_sqlite
+
+@repr(transparent)
+@derive(Copy)
+pub struct Database { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Statement { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Cell { priv raw: u64 }
+
+/// Import the host SQLite C API explicitly. Only the bootstrap connection loads code.
+pub shareable extern service Native {
+    priv fn threadsafe() -> i32 = "sqlite3_threadsafe"
+    priv fn open(@ptr path: [u8], @ptr mut db: [u64], flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    priv fn close(db: Database) -> i32 = "sqlite3_close_v2"
+    priv fn extended(db: Database, enabled: i32) -> i32 = "sqlite3_extended_result_codes"
+    priv fn control(db: Database, schema: std.ffi.CStr, operation: i32, @ptr mut info: [u64]) -> i32 = "sqlite3_file_control"
+    priv fn enable(db: Database, enabled: i32) -> i32 = "sqlite3_enable_load_extension"
+    priv fn load(db: Database, @ptr path: [u8], entry: std.ffi.CStr, err: u64) -> i32 = "sqlite3_load_extension"
+    priv fn auto_commit(db: Database) -> i32 = "sqlite3_get_autocommit"
+    priv fn prepare(db: Database, @ptr text: [u8], length: i32, @ptr mut out: [u64], tail: u64) -> i32 = "sqlite3_prepare_v2"
+    priv fn finalize(stmt: Statement) -> i32 = "sqlite3_finalize"
+    priv fn step(stmt: Statement) -> i32 = "sqlite3_step"
+    priv fn source(stmt: Statement) -> Option<std.ffi.CStr> = "sqlite3_sql"
+    priv fn readonly(stmt: Statement) -> i32 = "sqlite3_stmt_readonly"
+    priv fn changes(db: Database) -> i64 = "sqlite3_changes64"
+    priv fn script(db: Database, @ptr text: [u8], callback: u64, data: u64, err: u64) -> i32 = "sqlite3_exec"
+    priv fn params(stmt: Statement) -> i32 = "sqlite3_bind_parameter_count"
+    priv fn null(stmt: Statement, index: i32) -> i32 = "sqlite3_bind_null"
+    priv fn integer(stmt: Statement, index: i32, n: i64) -> i32 = "sqlite3_bind_int64"
+    priv fn real(stmt: Statement, index: i32, n: f64) -> i32 = "sqlite3_bind_double"
+    priv fn text(stmt: Statement, index: i32, @ptr data: [u8], n: i32, copy: i64) -> i32 = "sqlite3_bind_text"
+    priv fn blob(stmt: Statement, index: i32, @ptr data: [u8], n: i32, copy: i64) -> i32 = "sqlite3_bind_blob"
+    priv fn columns(stmt: Statement) -> i32 = "sqlite3_column_count"
+    priv fn name(stmt: Statement, index: i32) -> Option<std.ffi.CStr> = "sqlite3_column_name"
+    priv fn kind(stmt: Statement, index: i32) -> i32 = "sqlite3_column_type"
+    priv fn number(stmt: Statement, index: i32) -> i64 = "sqlite3_column_int64"
+    priv fn decimal(stmt: Statement, index: i32) -> f64 = "sqlite3_column_double"
+    priv fn string(stmt: Statement, index: i32) -> Option<Cell> = "sqlite3_column_text"
+    priv fn bytes(stmt: Statement, index: i32) -> Option<Cell> = "sqlite3_column_blob"
+    priv fn length(stmt: Statement, index: i32) -> i32 = "sqlite3_column_bytes"
+    priv fn copy(@ptr mut out: [u8], address: Cell, length: u64) -> u64 = "memcpy"
+}

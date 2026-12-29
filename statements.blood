@@ -1,0 +1,108 @@
+namespace vamp_sqlite
+
+priv fn checked(code: i32) fails { sql.Error } {
+    if code == 0 { return }
+    if code == 1555 || code == 2067 { fail .UniqueViolation }
+    if code == 787 { fail .ForeignKeyViolation }
+    match code & 255 {
+        5 | 6 => fail sql.Error.Busy,
+        19 => fail sql.Error.Constraint,
+        14 | 10 | 26 | 11 | 8 => fail sql.Error.Connection,
+        20 | 21 | 25 | 18 => fail sql.Error.Usage,
+        _ => fail sql.Error.Internal,
+    }
+}
+
+priv fn terminated(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    out.push(0)
+    out
+}
+
+priv fn bind(stmt: Statement, index: i32, value: sql.Val) needs { Native } fails { sql.Error } {
+    // SQLITE_TRANSIENT (-1): SQLite must copy buffers before returning to Blood.
+    let rc = match value {
+        .Null => Native.null(stmt, index),
+        .Bool(flag) => Native.integer(stmt, index, if flag { 1 } else { 0 }),
+        .Int(n) => Native.integer(stmt, index, n),
+        .Real(n) => Native.real(stmt, index, n),
+        .Text(s) => {
+            if s.len() > 2147483647 { fail sql.Error.Usage }
+            if s.is_empty() { Native.text(stmt, index, [0u8], 0, -1) }
+            else { Native.text(stmt, index, std.bytes.of_str(s), s.len().to_i32(), -1) }
+        },
+        .Bytes(data) => {
+            if data.len() > 2147483647 { fail sql.Error.Usage }
+            if data.is_empty() { Native.blob(stmt, index, [0u8], 0, -1) }
+            else { Native.blob(stmt, index, data, data.len().to_i32(), -1) }
+        },
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+    checked(rc)?
+}
+
+priv fn column(stmt: Statement, i: i32) -> sql.Val needs { Native } fails { sql.Error } {
+    let kind = Native.kind(stmt, i)
+    match kind {
+        1 => .Int(Native.number(stmt, i)),
+        2 => .Real(Native.decimal(stmt, i)),
+        3 | 4 => {
+            let raw = if kind == 3 { Native.string(stmt, i) } else { Native.bytes(stmt, i) }
+            let size = Native.length(stmt, i).to_u64()
+            let out = Vec.filled<u8>(size, 0)
+            if size > 0 {
+                let address = raw ?? fail sql.Error.Decode
+                let _ = Native.copy(mut out, address, size)
+            }
+            if kind == 3 {
+                if raw is .None { fail sql.Error.Decode }
+                return .Text(std.bytes.to_str(out) ?? fail sql.Error.Decode)
+            }
+            .Bytes(out)
+        },
+        5 => .Null,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn execute(db: Database, kind: sql.BatchKind, text: str, params: [sql.Val], read_only: bool = false)
+    -> sql.BatchOut needs { Native } fails { sql.Error } {
+    if text.is_empty() || text.len() > 2147483647 || text.contains("\0") { fail .Usage }
+    let out = [0u64; 1]
+    checked(Native.prepare(db, std.bytes.of_str(text), text.len().to_i32(), mut out, 0))?
+    let stmt = Statement { raw: out[0] }
+    if stmt.raw == 0 { fail .Usage }
+    defer { let _ = Native.finalize(stmt) }
+    let source = Native.source(stmt) ?? fail sql.Error.Internal
+    if source.len() != text.len() && !text[source.len()..].trim().is_empty() { fail .Usage }
+    if read_only && Native.readonly(stmt) == 0 { fail .Usage }
+    if Native.params(stmt).to_u64() != params.len() { fail .Usage }
+    for i in 0..params.len() { bind(stmt, i.to_i32() + 1, params[i])? }
+    let count = Native.columns(stmt)
+    if kind == .Exec {
+        if count != 0 { fail .Usage }
+        let rc = Native.step(stmt)
+        if rc != 101 { checked(rc)? }
+        return .Exec { changes: Native.changes(db) }
+    }
+    if count == 0 { fail .Usage }
+    let rows = sql.Rows { columns: [], items: [] }
+    for i in 0..count {
+        let name = Native.name(stmt, i) ?? fail sql.Error.Decode
+        rows.columns.push(name.to_str() ?? fail sql.Error.Decode)
+    }
+    loop {
+        let rc = Native.step(stmt)
+        if rc == 101 { break }
+        if rc != 100 { checked(rc)? }
+        let record = sql.Record { vals: Vec.with_capacity<sql.Val>(count.to_u64()) }
+        for i in 0..count { record.vals.push(column(stmt, i)?) }
+        rows.items.push(record)
+    }
+    .Rows { rows }
+}
+
+priv fn script(db: Database, text: str) needs { Native } fails { sql.Error } {
+    if text.contains("\0") { fail .Usage }
+    checked(Native.script(db, terminated(text), 0, 0, 0))?
+}

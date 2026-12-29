@@ -1,0 +1,124 @@
+namespace vamp_sqlite
+
+@derive(Copy)
+priv struct State {
+    db: Database
+    next: u64 = 1
+    active: u64 = 0
+    owner: u64 = 0
+    read_only: bool = false
+}
+
+priv fn check_scope(state: State, tx: sql.TxScope) needs { Native } fails { sql.Error } {
+    match tx {
+        .Auto => {
+            if state.active != 0 { fail sql.Error.Busy }
+            if Native.auto_commit(state.db) == 0 { fail sql.Error.Transaction }
+        },
+        .In(id) => {
+            if id == 0 || state.active != id || state.owner != std.tasks.job_id() ||
+                Native.auto_commit(state.db) != 0 { fail sql.Error.Transaction }
+        },
+    }
+}
+
+priv fn run_one(state: State, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val])
+    -> sql.BatchOut needs { Native } fails { sql.Error } {
+    check_scope(state, tx)?
+    let out = execute(state.db, kind, s, params, state.read_only)?
+    if tx is .Auto { require_autocommit(state.db)? }
+    out
+}
+
+/// A statement or script must not leave a transaction outside Db.begin's ownership.
+priv fn require_autocommit(db: Database) needs { Native } fails { sql.Error } {
+    if Native.auto_commit(db) == 0 {
+        script(db, "ROLLBACK")?
+        fail .Transaction
+    }
+}
+
+priv fn run_script(state: State, s: str) needs { Native } fails { sql.Error } {
+    check_scope(state, .Auto)?
+    let result = try script(state.db, s)
+    require_autocommit(state.db)?
+    if result is .Err(reason) { fail reason }
+}
+
+priv fn begin_tx(mut state: State, mode: sql.TxMode) -> u64 needs { Native } fails { sql.Error } {
+    if state.active != 0 { fail .Busy }
+    if state.next == 0 || Native.auto_commit(state.db) == 0 { fail .Transaction }
+    let start = match mode {
+        .Deferred | .ReadOnly => "BEGIN",
+        .Immediate => "BEGIN IMMEDIATE",
+        .Exclusive => "BEGIN EXCLUSIVE",
+    }
+    script(state.db, start)?
+    state.active = state.next
+    state.owner = std.tasks.job_id()
+    state.next += 1
+    state.read_only = mode == .ReadOnly
+    state.active
+}
+
+priv fn finish_tx(mut state: State, tx_id: u64, commit: bool) needs { Native } fails { sql.Error } {
+    if tx_id == 0 || state.active != tx_id || state.owner != std.tasks.job_id() { fail .Transaction }
+    if commit {
+        if Native.auto_commit(state.db) != 0 { fail .Transaction }
+        script(state.db, "COMMIT")?
+    } else if Native.auto_commit(state.db) == 0 {
+        script(state.db, "ROLLBACK")?
+    }
+    state.active = 0
+    state.read_only = false
+}
+
+priv fn close_state(move state: std.sync.Mutex<State>) needs { Native } {
+    let db = std.sync.Mutex.into_inner<State>(move state).db
+    let _ = Native.close(db)
+}
+
+priv fn finish(state: std.sync.Mutex<State>, id: u64, commit: bool) needs { Native } fails { sql.Error } {
+    let result = std.sync.Mutex.with<State, Result<(), sql.Error>>(state, |mut local: State| -> Result<(), sql.Error> {
+        try finish_tx(mut local, id, commit)
+    })
+    if result is .Err(reason) { fail reason }
+}
+
+/// One native connection per layer. Each independent worker should open its own layer.
+pub layer Open(path: str, mode: Mode): sql.Db needs { Native } fails { sql.Error } {
+    let state: std.sync.Mutex<State> = open_state(path, mode)?
+    defer close_state(move state)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let result = std.sync.Mutex.with<State, Result<sql.BatchOut, sql.Error>>(
+            state, |mut local: State| -> Result<sql.BatchOut, sql.Error> {
+                try run_one(local, tx, kind, s, params)
+            })
+        match move result { .Ok(out) => move out, .Err(reason) => fail reason }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let result = std.sync.Mutex.with<State, Result<(), sql.Error>>(state, |mut local: State| -> Result<(), sql.Error> {
+            try run_script(local, s)
+        })
+        if result is .Err(reason) { fail reason }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let result = std.sync.Mutex.with<State, Result<u64, sql.Error>>(state, |mut local: State| -> Result<u64, sql.Error> {
+            try begin_tx(mut local, mode)
+        })
+        match result { .Ok(id) => id, .Err(reason) => fail reason }
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } { finish(state, tx_id, true)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { finish(state, tx_id, false)? }
+}
+
+priv fn open_state(path: str, mode: Mode) -> std.sync.Mutex<State> needs { Native } fails { sql.Error } {
+    std.sync.Mutex.new(State { db: connect(path, mode)? })
+}
