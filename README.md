@@ -11,7 +11,7 @@ The tested host is 64-bit Linux with thread-safe system SQLite 3.54.1, extension
 From the application directory, install the adapter and keep `package.lock` under version control.
 
 ```sh
-blood pkg add github:maplepreneur/vamp_sqlite@v0.0.1 --caps Clock --allow-ffi
+blood pkg add github:VampiricHQ/vamp_sqlite@v0.0.1 --caps Clock --allow-ffi
 blood check
 ```
 
