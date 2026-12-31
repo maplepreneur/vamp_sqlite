@@ -6,6 +6,8 @@ This is an experimental, opt-in adapter. It does not change a generated app's ex
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Select a mode explicitly and evaluate the optional multi-writer module on a separate database.
+
 The tested host is 64-bit Linux with thread-safe system SQLite 3.54.1, extension loading enabled, a C compiler, Make and Git. The adapter links `libsqlite3`. It uses the upstream loadable module separately. Use a trusted local directory for that module. A path chosen by an HTTP request, tenant or job would allow native code execution.
 
 From the application directory, install the adapter and keep `package.lock` under version control.

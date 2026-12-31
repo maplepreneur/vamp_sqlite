@@ -1,0 +1,5 @@
+namespace vamp_sqlite.setup
+
+pub const SUMMARY: str = ""
+
+// The host supplies SQLite and any optional multi-writer module.

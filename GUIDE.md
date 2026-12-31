@@ -2,6 +2,8 @@ Choose Vampiric SQLite when you want to evaluate the system SQLite library or co
 
 ## Check the host and select a mode
 
+There is no local setup prompt. The adapter leaves existing connections alone. Choose a fresh file for experiments and load the optional multi-writer module only when testing that mode.
+
 Install a thread-safe system SQLite library with development files for `libsqlite3`. The package uses native bindings through the FFI grant. For the first test, use stock SQLite on a disposable local file. Stock mode needs no extra module.
 
 After `vamp add sqlite`, inspect the mode helper in `app/services/vamp_sqlite.blood`. The default `extension_sqlite_mode()` returns `.Stock`. The adapter enables write-ahead logging and foreign keys, sets synchronous writes to FULL and uses a zero busy timeout.
